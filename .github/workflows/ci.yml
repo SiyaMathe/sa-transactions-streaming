@@ -1,44 +1,97 @@
-name: Streaming Pipeline CI
+name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  JAVA_VERSION: "17"
 
 jobs:
-  test:
+  spark-tests:
+    name: Unit + Spark/Delta tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
-      - name: Install dependencies
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Cache Spark packages (Delta, Kafka connector)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ivy2
+          key: ivy-${{ hashFiles('requirements.txt', 'src/streaming/spark.py') }}
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Tests (rules, MERGE semantics, exactly-once replays, Gold, CDC, monitoring)
+        run: pytest -m "not integration" -v --cov --cov-report=term-missing
+
+      - name: Local pipeline demo (real Spark + Delta, run twice)
         run: |
-          python -m pip install --upgrade pip
-          pip install pandas pyarrow numpy pytest pytest-cov
+          python run_pipeline.py --events 3000 --clean-run
+          python run_pipeline.py --no-new-events
 
-      - name: Run unit tests
-        run: pytest tests/ -v --tb=short --cov=src --cov-report=term-missing
+  integration:
+    name: Integration (Kafka KRaft + Postgres + Debezium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Run full local pipeline
-        run: python run_pipeline.py --events 5000 --output data/output
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
-      - name: Verify outputs exist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Cache Spark packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.ivy2
+          key: ivy-${{ hashFiles('requirements.txt', 'src/streaming/spark.py') }}
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Start stack
         run: |
-          python -c "
-          import os, sys
-          paths = [
-            'data/output/silver/transactions/data.parquet',
-            'data/output/fraud_alerts/alerts.parquet',
-            'data/output/gold/transaction_summary/data.parquet',
-          ]
-          missing = [p for p in paths if not os.path.exists(p)]
-          if missing:
-            print('MISSING:', missing); sys.exit(1)
-          print('All outputs verified')
-          "
+          docker compose -f docker/docker-compose.yml up -d --wait kafka postgres connect
+          docker compose -f docker/docker-compose.yml run --rm kafka-init
+
+      - name: Register Debezium connector
+        run: python scripts/register_cdc_connector.py --timeout 180
+
+      - name: Integration tests
+        env:
+          REQUIRE_INTEGRATION: "1"   # unreachable services fail the job instead of skipping
+        run: pytest -m integration -v
+
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose -f docker/docker-compose.yml logs --tail=200
+
+      - name: Stop stack
+        if: always()
+        run: docker compose -f docker/docker-compose.yml down -v

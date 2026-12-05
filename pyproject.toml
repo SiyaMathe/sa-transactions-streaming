@@ -1,0 +1,22 @@
+[project]
+name = "sa-transactions-streaming"
+version = "2.0.0"
+description = "Kafka -> Spark Structured Streaming -> Delta Lake, with Debezium CDC and tested exactly-once MERGE"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "spark: needs a local Spark session (Java 17)",
+    "integration: needs the docker compose stack (Kafka, Postgres, Debezium)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::FutureWarning",
+]
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["src/producer/transaction_producer.py"]
