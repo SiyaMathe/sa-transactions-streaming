@@ -1,140 +1,207 @@
-# 📡 Real-Time SA Financial Transaction Streaming Pipeline
+# SA Transactions Streaming
 
-> **End-to-end streaming data engineering project** implementing the ELT pattern used in production at Mercedes-Benz South Africa — Kafka → PySpark Structured Streaming → Delta Lake MERGE INTO, with real-time fraud detection.
+**Kafka → Spark Structured Streaming → Delta Lake `MERGE`, plus Debezium CDC from Postgres, with exactly-once results proved by tests.**
 
-[![CI](https://github.com/SiyaMathe/nedbank-streaming-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/SiyaMathe/nedbank-streaming-pipeline/actions)
-[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![PySpark](https://img.shields.io/badge/PySpark-3.5-orange.svg)](https://spark.apache.org/)
-[![Delta Lake](https://img.shields.io/badge/Delta_Lake-3.0-blue.svg)](https://delta.io/)
-[![Kafka](https://img.shields.io/badge/Apache_Kafka-7.5-black.svg)](https://kafka.apache.org/)
+[![CI](https://github.com/SiyaMathe/sa-transactions-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/SiyaMathe/sa-transactions-streaming/actions/workflows/ci.yml)
+![Python 3.11](https://img.shields.io/badge/python-3.11-blue)
+![Spark 3.5](https://img.shields.io/badge/Spark-3.5.7-orange)
+![Delta Lake 3.3](https://img.shields.io/badge/Delta_Lake-3.3-00ADD4)
+![Kafka 3.9 KRaft](https://img.shields.io/badge/Kafka-3.9_KRaft-black)
+![Debezium 2.7](https://img.shields.io/badge/Debezium-2.7-91D443)
 
----
-
-## 🏗️ Architecture
-
-```
-SA Core Banking / Event Sources
-          │
-          ▼  (Kafka / Azure Event Hubs)
-┌─────────────────────────────┐
-│   sa.transactions.raw topic │  3 partitions, keyed by account_id
-└─────────────┬───────────────┘
-              │  PySpark Structured Streaming
-              ▼
-        🥉 Bronze Stream
-        Schema enforcement · JSON deserialise · Kafka metadata
-              │
-              ▼
-        🥈 Silver Stream
-        Type casting · Fraud feature engineering · Score computation
-              │
-     ┌────────┼──────────────┐
-     ▼        ▼              ▼
- Delta MERGE  Fraud Alerts   Gold Windows
- INTO upsert  (append-only)  (1-min tumbling)
- silver_txns  fraud_alerts   txn_summary
-```
-
-**Key pattern:** Delta Lake `MERGE INTO` replaces the legacy `ADF batch → PostgreSQL upsert` pattern, achieving:
-- ✅ Exactly-once processing semantics
-- ✅ Near real-time data freshness (10s micro-batches)
-- ✅ ~60% cloud cost reduction (no intermediate PostgreSQL hop)
-- ✅ Full ACID compliance with time-travel capability
+A streaming pipeline for synthetic South African card transactions. Every claim below is backed by a test that runs real Spark and Delta, locally and in CI. The integration job also runs real Kafka, Postgres and Debezium.
 
 ---
 
-## 🚀 Quick Start (local — no Kafka needed)
+## Architecture
+
+```text
+ Producer (synthetic SA card events, keyed by account_id)
+   │   AUTHORISED → SETTLED / REVERSED, plus injected redeliveries,
+   │   out-of-order events and poison messages
+   ▼
+ Kafka  sa.transactions.raw  (3 partitions, KRaft)            Postgres  public.accounts
+   │                                                             │  WAL (logical)
+   │                                                             ▼
+   │                                                          Debezium → Kafka  cdc.public.accounts
+   ▼                                                             │
+ Spark Structured Streaming                                      ▼
+   ├─ silver_transactions  (foreachBatch)                     accounts_cdc  (foreachBatch)
+   │    validate ──bad──▶ dead letter: Delta table + DLQ topic   dedupe by LSN → MERGE
+   │    fraud features (rule-based score)                        inserts, updates, deletes
+   │    dedupe per transaction_id → MERGE (newer wins)           (soft delete, no resurrection)
+   │    high risk → fraud_alerts (insert-only MERGE)             ▼
+   │                                                          Delta  silver/accounts
+   └─ gold_summary_1m
+        watermark 2 min · dropDuplicatesWithinWatermark(event_id)
+        1-min windows · approx_count_distinct · append
+        ▼
+      Delta  gold/transaction_summary_1m
+
+ StreamingQueryListener: rows, duration, rate, Kafka lag per micro-batch → log + JSONL
+```
+
+## Quick start
+
+No Docker needed. This runs the **real** Spark and Delta job over Kafka-shaped files: records with key, value, partition and offset, read by the same code path as the broker.
 
 ```bash
-# 1. Install dependencies
-pip install -r requirements.txt
-
-# 2. Run full pipeline (generates data + processes it)
-python run_pipeline.py
-
-# 3. Run tests
-pytest tests/ -v
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt                   # needs Java 17
+python run_pipeline.py --clean-run
+pytest -m "not integration"
 ```
 
-**Expected output:**
-```
-▶  Stage 1/2 — Generating synthetic transactions
-   Generated 10,000 events → data/raw/transactions.jsonl
-
-▶  Stage 2/2 — Streaming consumer
-   Transformed: 9,987 | Quarantined: 13
-   Fraud alerts: 312 high-risk transactions flagged
-
-Pipeline COMPLETE in 3.2s
-  Silver rows  : 9,987
-  Fraud alerts : 312  (3.12%)
-  Gold windows : 847
+```text
+================================================================
+  SA transactions streaming: local run
+================================================================
+  Produced        : 5,098 messages  {'new': 3524, 'updates': 1281, 'duplicates': 140, 'late': 98, 'malformed': 55}
+  Silver rows     : 3,524 transactions  {'AUTHORISED': 2243, 'SETTLED': 1181, 'REVERSED': 100}
+  Fraud alerts    : 8
+  Dead-lettered   : 55  {'invalid_event_time': 18, 'invalid_amount:non_positive': 14, 'malformed_json': 12, 'missing_field:transaction_id': 11}
+  Gold windows    : 10 finalised minutes; later minutes stay open until the watermark passes
 ```
 
-## 🐳 Full Stack with Kafka (Docker)
+That run had 3,524 new transactions, and Silver ended with 3,524 rows. The 140 redeliveries and 98 late events changed nothing they shouldn't have, and every one of the 55 poison messages went to the dead-letter table with a reason. Run `python run_pipeline.py --no-new-events` afterwards: it processes nothing, and the tables are unchanged.
+
+### Full stack: Kafka, Postgres and Debezium
 
 ```bash
-# Start Kafka + Zookeeper + Kafka UI
-cd docker && docker-compose up -d
-
-# Produce live events to Kafka
-python src/producer/transaction_producer.py --mode kafka --rate 50
-
-# Monitor topics at http://localhost:8080
+docker compose -f docker/docker-compose.yml up -d --wait     # Kafka (KRaft), Postgres, Kafka Connect
+docker compose -f docker/docker-compose.yml run --rm kafka-init
+python scripts/register_cdc_connector.py                     # Debezium Postgres connector
+python -m src.producer.transaction_producer --mode kafka --rate 50 --chaos
+python -m src.streaming.job --source kafka --with-cdc        # Ctrl+C to stop
+pytest -m integration                                        # end-to-end against the stack
 ```
+
+Add `--profile ui` to the compose command for Kafka UI on <http://localhost:8080>.
 
 ---
 
-## 🔍 Fraud Detection Engine
+## How exactly-once works here
 
-Rule-based scoring feeds an MLflow-managed XGBoost model in production:
+Spark's checkpoint gives at-least-once delivery into `foreachBatch`. Spark re-runs a batch if the driver dies after the sink commits but before the checkpoint does, and Kafka producers with retries redeliver. Exactly-once *table state* comes from making every write idempotent:
 
-| Rule | Weight | Trigger |
+```python
+# src/streaming/sinks.py
+latest = latest_per_key(events, "transaction_id", ["event_ts", "kafka_offset"])   # 1. dedupe the batch
+(silver.alias("t")
+   .merge(latest.alias("s"), "t.transaction_id = s.transaction_id")
+   .whenMatchedUpdateAll(condition=                                              # 2. only if newer
+       "s.event_ts > t.event_ts OR "
+       "(s.event_ts = t.event_ts AND s.event_id <> t.event_id AND s.kafka_offset > t.kafka_offset)")
+   .whenNotMatchedInsertAll()
+   .execute())
+```
+
+1. **Dedupe before MERGE.** If two source rows match one target row, Delta raises an error. A redelivered message does exactly that, so each batch is reduced to the newest event per key first.
+2. **Newer-wins condition.** An unconditional `whenMatchedUpdateAll()` lets a late AUTHORISED event overwrite a SETTLED one. Events for one transaction share a partition (keyed by account), so offset breaks event-time ties. A redelivery of the event already applied is a no-op.
+3. **Insert-only MERGE for side tables.** Fraud alerts and dead letters use `whenNotMatchedInsert` keyed on `transaction_id` and on `(topic, partition, offset)`, so replays insert nothing. The alternative, `txnAppId`/`txnVersion` idempotent appends, silently drops new data when a checkpoint is reset, because batch ids restart at 0.
+4. **Tables are created up front** (`tables.py`), not by a first-batch `mode("overwrite")`.
+
+### What the tests prove
+
+| Scenario | Test | Result |
 |---|---|---|
-| High amount (ZAR > 5,000) | 0.30 | Large domestic transactions |
-| High-risk category | 0.25 | Gambling, Crypto exchanges |
-| Foreign currency | 0.20 | Non-ZAR on domestic account |
-| Large ATM withdrawal | 0.15 | ATM > ZAR 3,000 |
-| No device ID (Online) | 0.10 | Sessionless online transaction |
+| Duplicates in one batch | `test_silver_merge.py` | one row, no MERGE error |
+| Late event in a later batch | `test_older_event_cannot_overwrite_newer` | newer state kept |
+| Same batch processed twice | `test_replaying_a_batch_changes_nothing` | all tables identical |
+| Restart from checkpoint | `test_restart_from_checkpoint_reprocesses_nothing` | 0 rows read, tables identical |
+| **Crash after MERGE, before checkpoint commit** (commit marker deleted) | `test_crash_between_merge_and_checkpoint_commit` | batch re-run, tables identical |
+| Checkpoint lost, all offsets replayed | `test_fresh_checkpoint_replay_of_same_offsets` | tables identical |
+| 1,200 chaotic messages | `test_final_state_matches_ground_truth` | Silver equals an independent Python computation |
+| Same against real Kafka, with DLQ topic | `integration/test_kafka_e2e.py` | ground truth + DLQ topic + replay |
+| Postgres INSERT / UPDATE / **DELETE** via Debezium | `integration/test_debezium_e2e.py` | delete captured, replay identical |
 
-**Fraud score ≥ 0.45** → `is_high_risk = True` → routed to fraud alerts Delta table  
-**Fraud score 0.25–0.44** → `requires_review = True` → flagged for analyst queue
-
----
-
-## 📊 Output Tables
-
-| Table | Type | Description |
-|---|---|---|
-| `silver/transactions` | Delta (MERGE INTO) | Cleansed transactions, upserted by `transaction_id` |
-| `fraud_alerts` | Delta (append) | High-risk events for real-time alerting |
-| `gold/transaction_summary` | Delta (append) | 1-min window KPIs by category + province |
+Gold is the exception: it is an append-only aggregation, so it is exactly-once through its checkpoint (the Delta sink records each batch id). Resetting the Gold checkpoint means rebuilding Gold, which is standard for append-mode aggregates.
 
 ---
 
-## ⚙️ Azure Deployment
+## Log-based CDC with Debezium
 
-```bash
-# 1. Upload Databricks notebook
-databricks workspace import pipelines/spark_jobs/03_streaming_job.py \
-  /Nedbank/streaming/03_streaming_job
+A watermark extract (`WHERE updated_at > :last_run`) only sees rows that still exist, so **hard deletes are invisible** to it. Debezium reads the Postgres WAL, so a `DELETE` arrives as an event with `op = 'd'` and the full before-image (`REPLICA IDENTITY FULL`).
 
-# 2. Configure Event Hubs connection string in notebook widgets
-# 3. Set ADLS Gen2 paths for silver/gold/checkpoint
-# 4. Attach to always-on Databricks cluster or schedule via Jobs API
+- Ordering uses the Postgres **LSN**, which is monotonic, so `s._source_lsn > t._source_lsn` decides whether a change applies.
+- Deletes are **soft** (`_is_deleted = true`, keeping the LSN). That tombstone row stops a replayed older insert from bringing the account back (`test_deleted_row_is_not_resurrected_by_replayed_insert`). `active_accounts()` filters them out.
+- Kafka tombstones (null values after a delete) are dropped. Unknown ops (such as truncate) go to the dead-letter table.
+
+## Dead-letter handling
+
+Invalid messages are never silently dropped. Each one gets a reason: `malformed_json`, `missing_field:<name>`, `invalid_amount:*`, `invalid_event_time`, `unsupported_status` or `unsupported_op`. Each is written to two places:
+
+- **`quarantine/dead_letter`** (Delta): keyed by source position, so exactly-once and queryable.
+- **`sa.transactions.dlq`** (Kafka): payload plus an `error_reason` header, for replay tooling. It is at-least-once, so consumers dedupe on the source position in the payload.
+
+JSON is parsed in `PERMISSIVE` mode with a `_corrupt_record` column. Otherwise Spark turns unparseable JSON into a row of nulls, indistinguishable from a sparse record.
+
+## Gold aggregates
+
+The original version of this job used `countDistinct` in a streaming aggregation, which Structured Streaming rejects at query start. Gold now uses:
+
+- `approx_count_distinct(account_id)` (HyperLogLog++)
+- a 2-minute watermark with **append** output: each window is written once, when final
+- `dropDuplicatesWithinWatermark(["event_id"])` so producer retries don't inflate counts
+- only `AUTHORISED` events, so a purchase is counted once, not once per lifecycle step
+- grouping by currency: amounts aren't summed across currencies
+
+## Monitoring
+
+`BatchMetricsListener` (a `StreamingQueryListener`) logs every micro-batch: input rows, processing rate, trigger duration and Kafka consumer lag (`maxOffsetsBehindLatest`). It appends the same data to `_metrics/streaming_progress.jsonl` and warns when lag passes a threshold.
+
+```text
+[silver_transactions] batch=0 rows=500 duration=28938ms rate=17.3/s lag=0
+[accounts_cdc] batch=0 rows=19 duration=20282ms rate=0.9/s lag=0
 ```
 
+One detail the tests caught: calling `batch_df.isEmpty()` inside `foreachBatch` is an extra scan that Spark counts in `numInputRows`, which inflated the reported throughput. The writers don't use it.
+
 ---
 
-## 🔧 Tech Stack
+## Repository layout
 
-| Component | Technology |
+```text
+src/
+  fraud_rules.py            weights and thresholds (single source of truth)
+  producer/                 synthetic events, chaos injection, Kafka + Kafka-shaped file sinks
+  streaming/
+    transforms.py           parse → validate → fraud features → dedupe (pure DataFrame functions)
+    sinks.py                Silver MERGE, fraud alerts, dead-letter sinks, foreachBatch writer
+    cdc.py                  Debezium envelope parsing, LSN-ordered MERGE, soft deletes
+    gold.py                 windowed aggregation
+    monitoring.py           StreamingQueryListener
+    sources.py · tables.py · schemas.py · config.py · spark.py · job.py
+  reference/pandas_reference.py   pure-Python rules: fast unit tests and a parity oracle for Spark
+pipelines/databricks/       thin notebook wrapper: Event Hubs SASL, secret scope, ADLS paths
+docker/                     compose (Kafka KRaft, Postgres 16, Debezium 2.7), init SQL, connector config
+scripts/register_cdc_connector.py
+tests/                      unit · Spark/Delta · streaming exactly-once · CDC · Gold · monitoring
+tests/integration/          real Kafka, real Debezium
+```
+
+## CI
+
+| Job | What runs |
 |---|---|
-| Message broker | Apache Kafka / Azure Event Hubs |
-| Stream processing | PySpark Structured Streaming 3.5 |
-| Storage format | Delta Lake (MERGE INTO, ACID, time-travel) |
-| Orchestration | Azure Data Factory / Databricks Jobs |
-| Local dev / CI | pandas, pyarrow |
-| Testing | pytest (30 unit tests) |
-| CI/CD | GitHub Actions |
-| Monitoring | Azure Monitor + Application Insights |
+| **Unit + Spark/Delta** | 74 tests on a local Spark 3.5 session with Delta 3.3, then the demo pipeline twice |
+| **Integration** | Docker Compose stack (Kafka KRaft, Postgres, Debezium); producer → Kafka → Spark → Delta and Postgres → Debezium → Delta. Services that can't be reached **fail** the job rather than skip |
+
+## Deploying on Databricks
+
+`pipelines/databricks/transactions_streaming_job.py` imports the same `src/streaming` code from a Databricks Git folder. It points the Kafka source at the Azure Event Hubs Kafka endpoint (SASL_SSL) and reads the connection string from a **secret scope**, not a widget. Tables live on ADLS Gen2. Use DBR 14.3 LTS or later (Spark 3.5, Delta 3).
+
+## Background
+
+This is a public reconstruction of the streaming ELT pattern I worked on at Mercedes-Benz South Africa: Event Hubs → Databricks Structured Streaming → Delta `MERGE`, replacing a batch ADF → PostgreSQL upsert flow. In that production system the change reduced the pipeline's share of cloud cost from about 80% to 30–40%. This repo contains no employer code or data. Everything here is synthetic and written from scratch.
+
+## Tech stack
+
+| | |
+|---|---|
+| Streaming | Spark Structured Streaming 3.5.7 (`foreachBatch`, watermarks, `availableNow`) |
+| Storage | Delta Lake 3.3 (`MERGE`, change data feed on Silver, `DESCRIBE HISTORY`) |
+| Messaging | Apache Kafka 3.9 in KRaft mode (no ZooKeeper) · Azure Event Hubs (Kafka endpoint) |
+| CDC | Debezium 2.7 Postgres connector (pgoutput) · PostgreSQL 16 |
+| Testing | pytest: 74 unit/Spark tests + 2 end-to-end integration tests, 89% coverage |
+| CI | GitHub Actions (Spark job, compose-based integration job) |
