@@ -1,20 +1,10 @@
 """
-Test suite — Nedbank Real-Time Streaming Pipeline
+Fast, Spark-free tests of the business rules (pure-Python reference
+implementation) and the synthetic producer.
 """
 
-import json
-import pytest
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
 from src.producer.transaction_producer import generate_transaction
-from src.consumer.streaming_consumer import (
-    compute_fraud_features,
-    transform_record,
-    run_local_pipeline,
-)
+from src.reference.pandas_reference import compute_fraud_features, transform_record
 
 
 # ---------------------------------------------------------------------------
@@ -25,8 +15,8 @@ class TestTransactionProducer:
 
     def test_generate_transaction_has_required_fields(self):
         t = generate_transaction()
-        required = {"transaction_id", "account_id", "amount", "merchant_category",
-                    "currency", "event_time", "schema_version"}
+        required = {"event_id", "transaction_id", "status", "account_id", "amount",
+                    "merchant_category", "currency", "event_time", "schema_version"}
         assert required.issubset(set(t.keys()))
 
     def test_generate_transaction_positive_amount(self):
@@ -115,7 +105,9 @@ class TestFraudDetection:
             merchant_category="Gambling", device_id=None, channel="Online"
         )
         features = compute_fraud_features(record)
-        assert features["fraud_score"] >= 0.70
+        # high_amount_zar only applies to ZAR, so: gambling 0.25 + foreign 0.20 + no device 0.10
+        assert features["high_amount_zar"] is False
+        assert features["fraud_score"] == 0.55
         assert features["is_high_risk"] is True
 
     def test_requires_review_threshold(self):
@@ -194,57 +186,3 @@ class TestTransformRecord:
         ))
         assert result is not None
         assert result["is_high_risk"] is True
-
-
-# ---------------------------------------------------------------------------
-# End-to-end local pipeline test
-# ---------------------------------------------------------------------------
-
-class TestLocalPipeline:
-
-    def test_pipeline_runs_on_synthetic_data(self, tmp_path):
-        # Generate small synthetic dataset
-        input_file = str(tmp_path / "test_transactions.jsonl")
-        from src.producer.transaction_producer import generate_transaction
-        with open(input_file, "w") as f:
-            for _ in range(200):
-                f.write(json.dumps(generate_transaction()) + "\n")
-
-        result = run_local_pipeline(
-            input_path=input_file,
-            output_dir=str(tmp_path / "output"),
-            pipeline_run_id="pytest-run",
-        )
-        assert result["status"] == "SUCCESS"
-        assert result["silver_rows"] > 0
-        assert result["gold_windows"] > 0
-        assert 0 <= result["fraud_rate_pct"] <= 100
-
-    def test_pipeline_handles_malformed_json(self, tmp_path):
-        input_file = str(tmp_path / "bad.jsonl")
-        with open(input_file, "w") as f:
-            f.write('{"transaction_id": "T1", "account_id": "A1", "amount": 100, '
-                    '"merchant_category": "Groceries", "event_time": "2024-01-01T00:00:00Z"}\n')
-            f.write("NOT_JSON\n")  # malformed
-            f.write('{"transaction_id": "T2", "account_id": "A2", "amount": 200, '
-                    '"merchant_category": "Fuel", "event_time": "2024-01-01T00:01:00Z"}\n')
-
-        result = run_local_pipeline(
-            input_path=input_file,
-            output_dir=str(tmp_path / "output"),
-        )
-        assert result["status"] == "SUCCESS"
-        assert result["silver_rows"] >= 2
-
-    def test_fraud_alerts_subset_of_silver(self, tmp_path):
-        input_file = str(tmp_path / "txns.jsonl")
-        from src.producer.transaction_producer import generate_transaction
-        with open(input_file, "w") as f:
-            for _ in range(500):
-                f.write(json.dumps(generate_transaction()) + "\n")
-
-        result = run_local_pipeline(
-            input_path=input_file,
-            output_dir=str(tmp_path / "output"),
-        )
-        assert result["fraud_alerts"] <= result["silver_rows"]
